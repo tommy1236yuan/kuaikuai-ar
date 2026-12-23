@@ -1,45 +1,287 @@
 <!doctype html>
 <html lang="zh-Hant">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>乖乖 AR</title>
-    <script type="module" src="https://ajax.googleapis.com/ajax/libs/model-viewer/4.0.0/model-viewer.min.js"></script>
-    <style>
-      html, body { margin: 0; height: 100%; background: #181a1f; color: #e5e7eb;
-        font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", "Microsoft JhengHei", sans-serif; }
-      model-viewer { width: 100%; height: 100%; --poster-color: transparent; }
-      .ar-btn { position: absolute; left: 50%; bottom: 48px; transform: translateX(-50%);
-        padding: 14px 26px; border: 0; border-radius: 999px; background: #48a436; color: #fff;
-        font-size: 17px; font-weight: 700; box-shadow: 0 6px 20px rgba(0,0,0,.35); }
-      .hint { position: absolute; top: 16px; left: 0; right: 0; text-align: center; font-size: 14px; opacity: .8; }
-      .credit { position: absolute; bottom: 10px; left: 0; right: 0; text-align: center; font-size: 11px; opacity: .55; padding: 0 12px; }
-      .credit a { color: inherit; }
-    </style>
-  </head>
-  <body>
-    <model-viewer
-      src="kuaikuai_ar.glb"
-      ios-src="kuaikuai_ar.usdz"
-      alt="旋轉的乖乖包裝"
-      ar
-      ar-modes="webxr scene-viewer quick-look"
-      ar-placement="floor"
-      ar-scale="auto"
-      camera-controls
-      autoplay
-      environment-image="neutral"
-      shadow-intensity="1"
-      camera-orbit="20deg 80deg 0.6m"
-    >
-      <button slot="ar-button" class="ar-btn">📷 放到我的畫面裡</button>
-      <div class="hint">點下方按鈕開啟相機，對著桌面或地板慢慢移動手機</div>
-      <div class="credit">
-        3D mesh “Package Low” by Bowen154 (<a href="https://sketchfab.com/3d-models/package-low-fb44add4533149ab9dc559ec34d1b96c">Sketchfab</a>),
-        <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>, modified.
-        Based on <a href="https://github.com/zuorenchen/kuai-kuai-render">kuai-kuai-render</a>.
-        乖乖 artwork &amp; trademarks © 乖乖股份有限公司 — personal, non-commercial use.
-      </div>
-    </model-viewer>
-  </body>
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>乖乖 AR</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #181a1f; color: #e5e7eb;
+    font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", "Noto Sans CJK TC", "Microsoft JhengHei", sans-serif; }
+  canvas { display: block; }
+  input, button { font: inherit; }
+  .field { width: 100%; padding: 12px 14px; border-radius: 12px; border: 1px solid #3a3f4a;
+    background: #0f1115; color: #fff; font-size: 18px; }
+  .btn { padding: 12px 16px; border: 0; border-radius: 12px; background: #2a2f3a; color: #fff; font-size: 15px; font-weight: 600; }
+  .btn.primary { background: #48a436; }
+  .btn.danger { background: #8b2d2d; }
+  .btn:disabled { opacity: .45; }
+
+  /* landing */
+  #landing { position: fixed; left: 0; right: 0; bottom: 0; padding: 18px 18px 26px;
+    background: linear-gradient(transparent, rgba(0,0,0,.75) 30%); }
+  #landing h1 { margin: 0 0 4px; font-size: 22px; }
+  #landing p { margin: 0 0 12px; font-size: 13px; opacity: .8; }
+  #landing .row { display: flex; gap: 10px; margin-top: 10px; }
+  #landing .row .btn { flex: 1; font-size: 17px; padding: 14px; }
+  #support { font-size: 13px; color: #fca5a5; margin-top: 10px; display: none; }
+
+  /* AR overlay (WebXR dom-overlay) */
+  #overlay { display: none; position: fixed; inset: 0; pointer-events: none; }
+  #overlay .panel { pointer-events: auto; position: absolute; left: 10px; right: 10px;
+    background: rgba(15,17,21,.78); border-radius: 16px; padding: 10px; backdrop-filter: blur(6px); }
+  #topPanel { top: 10px; }
+  #topPanel .label { font-size: 12px; opacity: .75; margin: 0 2px 6px; }
+  #bottomPanel { bottom: 14px; display: flex; gap: 8px; flex-wrap: wrap; }
+  #bottomPanel .btn { flex: 1 1 22%; padding: 12px 6px; font-size: 14px; }
+  #hint { position: absolute; left: 0; right: 0; top: 118px; text-align: center; font-size: 14px;
+    text-shadow: 0 1px 4px #000; padding: 0 16px; }
+  .credit { position: fixed; top: 8px; left: 0; right: 0; text-align: center; font-size: 10px; opacity: .45; padding: 0 10px; }
+  .credit a { color: inherit; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div class="credit">
+  3D mesh “Package Low” by Bowen154 (<a href="https://sketchfab.com/3d-models/package-low-fb44add4533149ab9dc559ec34d1b96c">Sketchfab</a>,
+  <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>, modified) ·
+  based on <a href="https://github.com/zuorenchen/kuai-kuai-render">kuai-kuai-render</a> ·
+  乖乖 artwork &amp; trademarks © 乖乖股份有限公司, personal non-commercial use
+</div>
+
+<div id="landing">
+  <h1>乖乖 AR</h1>
+  <p>先輸入第一包要寫的字，進入 AR 後每一包都可以分別修改。</p>
+  <input id="landingText" class="field" maxlength="16" value="乖乖" placeholder="包裝上的字（最多 16 字）" />
+  <div class="row"><button id="startAR" class="btn primary" disabled>📷 開始 AR</button></div>
+  <div id="support"></div>
+</div>
+
+<div id="overlay">
+  <div id="topPanel" class="panel">
+    <div class="label" id="editLabel">新的一包要寫的字</div>
+    <input id="arText" class="field" maxlength="16" placeholder="包裝上的字（最多 16 字）" />
+  </div>
+  <div id="hint">慢慢移動手機，掃描桌面或平面…</div>
+  <div id="bottomPanel" class="panel">
+    <button id="smaller" class="btn" disabled>－ 縮小</button>
+    <button id="bigger" class="btn" disabled>＋ 放大</button>
+    <button id="spin" class="btn" disabled>⏸ 停轉</button>
+    <button id="deselect" class="btn" disabled>✚ 再放一包</button>
+    <button id="remove" class="btn danger" disabled>🗑 刪除</button>
+    <button id="exit" class="btn">✕ 結束</button>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+
+const TEX = 2048, MAX_LEN = 16, EXPIRY = "20270604";
+const $ = (id) => document.getElementById(id);
+
+// ---------- renderer / scene
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.xr.enabled = true;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+const key = new THREE.DirectionalLight(0xfff8ef, 1.6); key.position.set(1.5, 3, 2);
+scene.add(key, new THREE.HemisphereLight(0xeff6ff, 0x263238, 0.9));
+
+const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.01, 40);
+camera.position.set(0, 0.07, 0.78);
+camera.lookAt(0, 0.035, 0);
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- shared assets
+const loadImg = (src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+let baseImg = null, bagTemplate = null;
+
+const shadowTex = (() => {
+  const c = Object.assign(document.createElement("canvas"), { width: 128, height: 128 });
+  const g = c.getContext("2d"), grd = g.createRadialGradient(64, 64, 4, 64, 64, 62);
+  grd.addColorStop(0, "rgba(0,0,0,0.45)"); grd.addColorStop(1, "rgba(0,0,0,0)");
+  g.fillStyle = grd; g.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+})();
+const shadowGeo = new THREE.PlaneGeometry(0.2, 0.1).rotateX(-Math.PI / 2);
+const shadowMat = new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, depthWrite: false });
+const ringGeo = new THREE.RingGeometry(0.1, 0.112, 48).rotateX(-Math.PI / 2);
+const ringMat = new THREE.MeshBasicMaterial({ color: 0x86efac, transparent: true, opacity: 0.9 });
+
+function drawBag(ctx, text) {
+  ctx.drawImage(baseImg, 0, 0, TEX, TEX);
+  const t = (text || "").trim().slice(0, MAX_LEN);
+  if (t) {
+    const fs = t.length > 11 ? 52 : t.length > 7 ? 64 : 78;
+    ctx.save(); ctx.translate(976, 1355); ctx.rotate(-0.015);
+    ctx.fillStyle = "#111827";
+    ctx.font = `900 ${fs}px "Noto Sans TC","Noto Sans CJK TC","PingFang TC","Microsoft JhengHei",sans-serif`;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(t, 0, 0); ctx.restore();
+  }
+  ctx.save(); ctx.translate(264, 552); ctx.fillStyle = "#1f2937";
+  ctx.font = '600 22px Consolas,"Courier New",monospace';
+  ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(EXPIRY, 0, 0); ctx.restore();
+}
+
+function makeBag(text) {
+  const canvas = Object.assign(document.createElement("canvas"), { width: TEX, height: TEX });
+  const ctx = canvas.getContext("2d");
+  const tex = new THREE.CanvasTexture(canvas);
+  Object.assign(tex, { colorSpace: THREE.SRGBColorSpace, flipY: false,
+    wrapS: THREE.ClampToEdgeWrapping, wrapT: THREE.ClampToEdgeWrapping,
+    anisotropy: renderer.capabilities.getMaxAnisotropy() });
+  const mat = new THREE.MeshPhysicalMaterial({ map: tex, roughness: 0.3, metalness: 0.14,
+    clearcoat: 0.5, clearcoatRoughness: 0.24, side: THREE.DoubleSide });
+  const model = bagTemplate.clone(true);
+  const spinner = new THREE.Group(); spinner.add(model);
+  const root = new THREE.Group();
+  const shadow = new THREE.Mesh(shadowGeo, shadowMat); shadow.position.y = 0.001;
+  const ring = new THREE.Mesh(ringGeo, ringMat); ring.position.y = 0.002; ring.visible = false;
+  root.add(spinner, shadow, ring);
+  const bag = { root, spinner, ring, canvas, ctx, tex, mat, text: "", scale: 1, spinning: true };
+  model.traverse((o) => { if (o.isMesh) { o.material = mat; o.userData.bag = bag; } });
+  setBagText(bag, text);
+  return bag;
+}
+function setBagText(bag, text) { bag.text = text; drawBag(bag.ctx, text); bag.tex.needsUpdate = true; }
+function disposeBag(bag) { bag.tex.dispose(); bag.mat.dispose(); scene.remove(bag.root); }
+
+// ---------- preview (before AR)
+let previewBag = null;
+Promise.all([loadImg("bag_base.jpg"), new GLTFLoader().loadAsync("kuaikuai_ar.glb")]).then(([img, gltf]) => {
+  baseImg = img;
+  bagTemplate = gltf.scene;
+  previewBag = makeBag($("landingText").value);
+  scene.add(previewBag.root);
+  checkSupport();
+});
+$("landingText").addEventListener("input", (e) => previewBag && setBagText(previewBag, e.target.value));
+
+// ---------- AR
+const bags = [];
+let selected = null, hitTestSource = null;
+const reticle = new THREE.Mesh(new THREE.RingGeometry(0.035, 0.045, 32).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ color: 0xffffff }));
+reticle.matrixAutoUpdate = false; reticle.visible = false; scene.add(reticle);
+
+async function checkSupport() {
+  const ok = navigator.xr && await navigator.xr.isSessionSupported("immersive-ar").catch(() => false);
+  if (ok) { $("startAR").disabled = false; return; }
+  $("support").style.display = "block";
+  $("support").textContent = "這個瀏覽器不支援 AR。請用 Android 的 Chrome 開啟（不要用 LINE、IG 內建瀏覽器），並確認已安裝 Google Play Services for AR。";
+}
+
+$("startAR").addEventListener("click", async () => {
+  $("overlay").style.display = "block";   // dom-overlay root must be visible when the session starts
+  try {
+    const session = await navigator.xr.requestSession("immersive-ar", {
+      requiredFeatures: ["hit-test"], optionalFeatures: ["dom-overlay"],
+      domOverlay: { root: $("overlay") } });
+    renderer.xr.setReferenceSpaceType("local");
+    await renderer.xr.setSession(session);
+    hitTestSource = await session.requestHitTestSource({ space: await session.requestReferenceSpace("viewer") });
+    session.addEventListener("end", onSessionEnd);
+    previewBag.root.visible = false;
+    $("landing").style.display = "none";
+    $("overlay").style.display = "block";
+    $("arText").value = $("landingText").value;
+    select(null);
+  } catch (err) {
+    $("overlay").style.display = "none";
+    $("support").style.display = "block";
+    $("support").textContent = "無法啟動 AR：" + err.message;
+  }
+});
+
+function onSessionEnd() {
+  hitTestSource = null; reticle.visible = false;
+  bags.splice(0).forEach(disposeBag); selected = null;
+  previewBag.root.visible = true;
+  $("overlay").style.display = "none"; $("landing").style.display = "block";
+  camera.position.set(0, 0.07, 0.78); camera.lookAt(0, 0.035, 0);
+}
+
+// taps on the UI panels must not place bags
+document.querySelectorAll("#overlay .panel").forEach((p) =>
+  p.addEventListener("beforexrselect", (e) => e.preventDefault()));
+
+function select(bag) {
+  if (selected) selected.ring.visible = false;
+  selected = bag;
+  if (bag) { bag.ring.visible = true; $("arText").value = bag.text; }
+  $("editLabel").textContent = bag ? "正在修改選取的這一包" : "新的一包要寫的字";
+  ["smaller", "bigger", "spin", "deselect", "remove"].forEach((id) => ($(id).disabled = !bag));
+  if (bag) $("spin").textContent = bag.spinning ? "⏸ 停轉" : "▶ 旋轉";
+  updateHint();
+}
+function updateHint() {
+  $("hint").textContent = !reticle.visible ? "慢慢移動手機，掃描桌面或平面…"
+    : selected ? "點畫面空白處放下一包；點其他乖乖可以切換選取"
+    : "點畫面放一包乖乖";
+}
+
+$("arText").addEventListener("input", (e) => { if (selected) setBagText(selected, e.target.value); });
+$("smaller").onclick = () => { selected.scale = Math.max(0.3, selected.scale / 1.25); selected.root.scale.setScalar(selected.scale); };
+$("bigger").onclick = () => { selected.scale = Math.min(4, selected.scale * 1.25); selected.root.scale.setScalar(selected.scale); };
+$("spin").onclick = () => { selected.spinning = !selected.spinning; select(selected); };
+$("deselect").onclick = () => select(null);
+$("remove").onclick = () => { const b = selected; select(null); bags.splice(bags.indexOf(b), 1); disposeBag(b); };
+$("exit").onclick = () => renderer.xr.getSession()?.end();
+
+const controller = renderer.xr.getController(0);
+scene.add(controller);
+const raycaster = new THREE.Raycaster(), rot = new THREE.Matrix4();
+controller.addEventListener("select", () => {
+  rot.identity().extractRotation(controller.matrixWorld);
+  raycaster.ray.origin.setFromMatrixPosition(controller.matrixWorld);
+  raycaster.ray.direction.set(0, 0, -1).applyMatrix4(rot);
+  const hit = raycaster.intersectObjects(bags.map((b) => b.spinner), true)[0];
+  if (hit) { select(hit.object.userData.bag); return; }
+  if (!reticle.visible) return;
+  const bag = makeBag($("arText").value);
+  const p = new THREE.Vector3().setFromMatrixPosition(reticle.matrix);
+  const cam = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+  bag.root.position.copy(p);
+  bag.root.rotation.y = Math.atan2(cam.x - p.x, cam.z - p.z);
+  scene.add(bag.root); bags.push(bag);
+  select(bag);
+});
+
+// ---------- loop
+const clock = new THREE.Clock();
+renderer.setAnimationLoop((time, frame) => {
+  const dt = Math.min(clock.getDelta(), 0.06);
+  if (frame && hitTestSource) {
+    const results = frame.getHitTestResults(hitTestSource);
+    const was = reticle.visible;
+    if (results.length) {
+      reticle.visible = true;
+      reticle.matrix.fromArray(results[0].getPose(renderer.xr.getReferenceSpace()).transform.matrix);
+    } else reticle.visible = false;
+    if (was !== reticle.visible) updateHint();
+  }
+  if (previewBag?.root.visible) previewBag.spinner.rotation.y += 0.72 * dt;
+  for (const b of bags) if (b.spinning) b.spinner.rotation.y += 0.72 * dt;
+  renderer.render(scene, camera);
+});
+</script>
+</body>
 </html>
