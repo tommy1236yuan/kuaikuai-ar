@@ -136,7 +136,7 @@ const shadowTex = (() => {
   g.fillStyle = grd; g.fillRect(0, 0, 128, 128);
   return new THREE.CanvasTexture(c);
 })();
-const shadowGeo = new THREE.PlaneGeometry(0.2, 0.1).rotateX(-Math.PI / 2);
+const shadowGeo = new THREE.PlaneGeometry(0.21, 0.1).rotateX(-Math.PI / 2);   // matches the bag's footprint
 const shadowMat = new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, depthWrite: false });
 const ringGeo = new THREE.RingGeometry(0.1, 0.112, 48).rotateX(-Math.PI / 2);
 const ringMat = new THREE.MeshBasicMaterial({ color: 0x86efac, transparent: true, opacity: 0.9 });
@@ -170,7 +170,8 @@ function makeBag(text) {
   const root = new THREE.Group();
   const shadow = new THREE.Mesh(shadowGeo, shadowMat); shadow.position.y = 0.001;
   const ring = new THREE.Mesh(ringGeo, ringMat); ring.position.y = 0.002; ring.visible = false;
-  root.add(spinner, shadow, ring);
+  spinner.add(shadow);          // shadow turns with the bag
+  root.add(spinner, ring);
   const bag = { root, spinner, shadow, ring, canvas, ctx, tex, mat, text: "", scale: 1, spinning: true,
     body: null, base: null };
   model.traverse((o) => { if (o.isMesh) { o.material = mat; o.userData.bag = bag; } });
