@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>乖乖 AR</title>
+    <script type="module" src="https://ajax.googleapis.com/ajax/libs/model-viewer/4.0.0/model-viewer.min.js"></script>
+    <style>
+      html, body { margin: 0; height: 100%; background: #181a1f; color: #e5e7eb;
+        font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", "Microsoft JhengHei", sans-serif; }
+      model-viewer { width: 100%; height: 100%; --poster-color: transparent; }
+      .ar-btn { position: absolute; left: 50%; bottom: 48px; transform: translateX(-50%);
+        padding: 14px 26px; border: 0; border-radius: 999px; background: #48a436; color: #fff;
+        font-size: 17px; font-weight: 700; box-shadow: 0 6px 20px rgba(0,0,0,.35); }
+      .hint { position: absolute; top: 16px; left: 0; right: 0; text-align: center; font-size: 14px; opacity: .8; }
+      .credit { position: absolute; bottom: 10px; left: 0; right: 0; text-align: center; font-size: 11px; opacity: .55; padding: 0 12px; }
+      .credit a { color: inherit; }
+    </style>
+  </head>
+  <body>
+    <model-viewer
+      src="kuaikuai_ar.glb"
+      ios-src="kuaikuai_ar.usdz"
+      alt="旋轉的乖乖包裝"
+      ar
+      ar-modes="webxr scene-viewer quick-look"
+      ar-placement="floor"
+      ar-scale="auto"
+      camera-controls
+      autoplay
+      environment-image="neutral"
+      shadow-intensity="1"
+      camera-orbit="20deg 80deg 0.6m"
+    >
+      <button slot="ar-button" class="ar-btn">📷 放到我的畫面裡</button>
+      <div class="hint">點下方按鈕開啟相機，對著桌面或地板慢慢移動手機</div>
+      <div class="credit">
+        3D mesh “Package Low” by Bowen154 (<a href="https://sketchfab.com/3d-models/package-low-fb44add4533149ab9dc559ec34d1b96c">Sketchfab</a>),
+        <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>, modified.
+        Based on <a href="https://github.com/zuorenchen/kuai-kuai-render">kuai-kuai-render</a>.
+        乖乖 artwork &amp; trademarks © 乖乖股份有限公司 — personal, non-commercial use.
+      </div>
+    </model-viewer>
+  </body>
+</html>
