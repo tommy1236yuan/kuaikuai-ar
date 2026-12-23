@@ -14,35 +14,38 @@
     background: #0f1115; color: #fff; font-size: 18px; }
   .btn { padding: 12px 16px; border: 0; border-radius: 12px; background: #2a2f3a; color: #fff; font-size: 15px; font-weight: 600; }
   .btn.primary { background: #48a436; }
+  .btn.accent { background: #b45309; }
   .btn.danger { background: #8b2d2d; }
-  .btn:disabled { opacity: .45; }
+  .btn:disabled { opacity: .4; }
 
-  /* landing */
   #landing { position: fixed; left: 0; right: 0; bottom: 0; padding: 18px 18px 26px;
-    background: linear-gradient(transparent, rgba(0,0,0,.75) 30%); }
+    background: linear-gradient(transparent, rgba(0,0,0,.78) 30%); }
   #landing h1 { margin: 0 0 4px; font-size: 22px; }
   #landing p { margin: 0 0 12px; font-size: 13px; opacity: .8; }
   #landing .row { display: flex; gap: 10px; margin-top: 10px; }
   #landing .row .btn { flex: 1; font-size: 17px; padding: 14px; }
   #support { font-size: 13px; color: #fca5a5; margin-top: 10px; display: none; }
+  #iosNote { font-size: 12px; opacity: .75; margin-top: 8px; display: none; }
 
-  /* AR overlay (WebXR dom-overlay) */
   #overlay { display: none; position: fixed; inset: 0; pointer-events: none; }
   #overlay .panel { pointer-events: auto; position: absolute; left: 10px; right: 10px;
-    background: rgba(15,17,21,.78); border-radius: 16px; padding: 10px; backdrop-filter: blur(6px); }
+    background: rgba(15,17,21,.78); border-radius: 16px; padding: 10px; }
   #topPanel { top: 10px; }
   #topPanel .label { font-size: 12px; opacity: .75; margin: 0 2px 6px; }
-  #bottomPanel { bottom: 14px; display: flex; gap: 8px; flex-wrap: wrap; }
-  #bottomPanel .btn { flex: 1 1 22%; padding: 12px 6px; font-size: 14px; }
+  #bottomPanel { bottom: 14px; display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+  #bottomPanel .btn { padding: 11px 2px; font-size: 12.5px; border-radius: 10px; }
   #hint { position: absolute; left: 0; right: 0; top: 118px; text-align: center; font-size: 14px;
     text-shadow: 0 1px 4px #000; padding: 0 16px; }
+  #showUI { display: none; pointer-events: auto; position: absolute; right: 10px; bottom: 14px;
+    width: 34px; height: 34px; border-radius: 50%; border: 0; background: rgba(255,255,255,.18); color: #fff; font-size: 15px; }
   .credit { position: fixed; top: 8px; left: 0; right: 0; text-align: center; font-size: 10px; opacity: .45; padding: 0 10px; }
   .credit a { color: inherit; }
 </style>
 <script type="importmap">
 { "imports": {
   "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+  "cannon-es": "https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"
 } }
 </script>
 </head>
@@ -56,9 +59,13 @@
 
 <div id="landing">
   <h1>乖乖 AR</h1>
-  <p>先輸入第一包要寫的字，進入 AR 後每一包都可以分別修改。</p>
+  <p id="landingTip">先輸入第一包要寫的字，進入 AR 後每一包都可以分別修改。</p>
   <input id="landingText" class="field" maxlength="16" value="乖乖" placeholder="包裝上的字（最多 16 字）" />
-  <div class="row"><button id="startAR" class="btn primary" disabled>📷 開始 AR</button></div>
+  <div class="row">
+    <button id="startAR" class="btn primary" disabled>📷 開始 AR</button>
+    <button id="startQL" class="btn primary" style="display:none" disabled>📷 用 iPhone AR 查看</button>
+  </div>
+  <div id="iosNote">iPhone 版會用系統內建的 AR 檢視器：一次放一包，可以用手指移動、旋轉、縮放；畫面下方的快門鍵可以拍照，長按可以錄影。</div>
   <div id="support"></div>
 </div>
 
@@ -72,19 +79,26 @@
     <button id="smaller" class="btn" disabled>－ 縮小</button>
     <button id="bigger" class="btn" disabled>＋ 放大</button>
     <button id="spin" class="btn" disabled>⏸ 停轉</button>
-    <button id="deselect" class="btn" disabled>✚ 再放一包</button>
     <button id="remove" class="btn danger" disabled>🗑 刪除</button>
+    <button id="deselect" class="btn" disabled>✚ 再放</button>
+    <button id="drop" class="btn accent" disabled>💥 掉下來</button>
+    <button id="restore" class="btn" disabled>↺ 復原</button>
+    <button id="hideUI" class="btn">🎬 隱藏</button>
     <button id="exit" class="btn">✕ 結束</button>
   </div>
+  <button id="showUI" aria-label="顯示介面">👁</button>
 </div>
 
 <script type="module">
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { USDZExporter } from "three/addons/exporters/USDZExporter.js";
+import * as CANNON from "cannon-es";
 
 const TEX = 2048, MAX_LEN = 16, EXPIRY = "20270604";
 const $ = (id) => document.getElementById(id);
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
 // ---------- renderer / scene
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -103,8 +117,8 @@ const key = new THREE.DirectionalLight(0xfff8ef, 1.6); key.position.set(1.5, 3, 
 scene.add(key, new THREE.HemisphereLight(0xeff6ff, 0x263238, 0.9));
 
 const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.01, 40);
-camera.position.set(0, 0.07, 0.78);
-camera.lookAt(0, 0.035, 0);
+const resetPreviewCam = () => { camera.position.set(0, 0.07, 0.78); camera.lookAt(0, 0.035, 0); };
+resetPreviewCam();
 addEventListener("resize", () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
@@ -113,6 +127,7 @@ addEventListener("resize", () => {
 // ---------- shared assets
 const loadImg = (src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
 let baseImg = null, bagTemplate = null;
+const bagSize = new THREE.Vector3();
 
 const shadowTex = (() => {
   const c = Object.assign(document.createElement("canvas"), { width: 128, height: 128 });
@@ -156,28 +171,129 @@ function makeBag(text) {
   const shadow = new THREE.Mesh(shadowGeo, shadowMat); shadow.position.y = 0.001;
   const ring = new THREE.Mesh(ringGeo, ringMat); ring.position.y = 0.002; ring.visible = false;
   root.add(spinner, shadow, ring);
-  const bag = { root, spinner, ring, canvas, ctx, tex, mat, text: "", scale: 1, spinning: true };
+  const bag = { root, spinner, shadow, ring, canvas, ctx, tex, mat, text: "", scale: 1, spinning: true,
+    body: null, base: null };
   model.traverse((o) => { if (o.isMesh) { o.material = mat; o.userData.bag = bag; } });
   setBagText(bag, text);
   return bag;
 }
 function setBagText(bag, text) { bag.text = text; drawBag(bag.ctx, text); bag.tex.needsUpdate = true; }
-function disposeBag(bag) { bag.tex.dispose(); bag.mat.dispose(); scene.remove(bag.root); }
+function disposeBag(bag) {
+  if (bag.body) world.removeBody(bag.body);
+  bag.tex.dispose(); bag.mat.dispose(); scene.remove(bag.root);
+}
 
 // ---------- preview (before AR)
 let previewBag = null;
 Promise.all([loadImg("bag_base.jpg"), new GLTFLoader().loadAsync("kuaikuai_ar.glb")]).then(([img, gltf]) => {
   baseImg = img;
   bagTemplate = gltf.scene;
+  new THREE.Box3().setFromObject(bagTemplate).getSize(bagSize);
   previewBag = makeBag($("landingText").value);
   scene.add(previewBag.root);
-  checkSupport();
+  isIOS ? setupIOS() : checkSupport();
 });
-$("landingText").addEventListener("input", (e) => previewBag && setBagText(previewBag, e.target.value));
+$("landingText").addEventListener("input", (e) => {
+  if (!previewBag) return;
+  setBagText(previewBag, e.target.value);
+  if (isIOS) scheduleUSDZ();
+});
 
-// ---------- AR
+// ---------- iPhone: AR Quick Look with an in-browser generated USDZ
+let usdzUrl = null, usdzTimer = 0, usdzBusy = false, usdzAgain = false;
+function setupIOS() {
+  $("startAR").style.display = "none";
+  $("startQL").style.display = "block";
+  $("iosNote").style.display = "block";
+  $("landingTip").textContent = "輸入包裝上要寫的字，再按下方按鈕放到你的畫面裡。";
+  if (!document.createElement("a").relList.supports("ar")) {
+    $("support").style.display = "block";
+    $("support").textContent = "請用 iPhone 內建的 Safari 開啟這個網址（不要用 LINE、IG 內建瀏覽器）。";
+  }
+  scheduleUSDZ(0);
+}
+function scheduleUSDZ(delay = 500) {
+  $("startQL").disabled = true;
+  clearTimeout(usdzTimer);
+  usdzTimer = setTimeout(buildUSDZ, delay);
+}
+async function buildUSDZ() {
+  if (usdzBusy) { usdzAgain = true; return; }
+  usdzBusy = true;
+  const bag = makeBag($("landingText").value);
+  bag.shadow.visible = false;
+  const group = new THREE.Group(); group.add(bag.root);
+  const data = await new USDZExporter().parseAsync(group, { quickLookCompatible: true, maxTextureSize: 2048 });
+  bag.tex.dispose(); bag.mat.dispose();
+  if (usdzUrl) URL.revokeObjectURL(usdzUrl);
+  usdzUrl = URL.createObjectURL(new Blob([data], { type: "model/vnd.usdz+zip" }));
+  usdzBusy = false;
+  if (usdzAgain) { usdzAgain = false; return buildUSDZ(); }
+  $("startQL").disabled = false;
+}
+$("startQL").addEventListener("click", () => {
+  if (!usdzUrl) return;
+  const a = document.createElement("a");
+  a.rel = "ar"; a.href = usdzUrl;
+  a.appendChild(document.createElement("img"));
+  a.click();
+});
+
+// ---------- physics
+const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
+world.broadphase = new CANNON.SAPBroadphase(world);
+world.allowSleep = true;
+world.defaultContactMaterial.friction = 0.45;
+world.defaultContactMaterial.restitution = 0.15;
+const floorBody = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
+floorBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+world.addBody(floorBody);
+let floorY = Infinity;            // lowest surface seen by the hit test = the floor
+
+function dropAll() {
+  const live = bags.filter((b) => !b.body);
+  if (!live.length) return;
+  const fy = Number.isFinite(floorY) ? floorY : Math.min(...bags.map((b) => b.base.pos.y));
+  floorBody.position.y = Math.min(fy, ...bags.map((b) => b.base.pos.y));
+  for (const b of live) {
+    const s = b.scale, h = bagSize.y * s;
+    const q = new THREE.Quaternion().multiplyQuaternions(b.root.quaternion, b.spinner.quaternion);
+    const center = b.root.position.clone(); center.y += h / 2;
+    b.spinner.rotation.set(0, 0, 0);
+    b.spinner.position.y = -bagSize.y / 2;
+    b.root.quaternion.copy(q);
+    b.root.position.copy(center);
+    b.shadow.visible = false; b.ring.visible = false;
+    const body = new CANNON.Body({
+      mass: 0.12,
+      shape: new CANNON.Box(new CANNON.Vec3(bagSize.x / 2 * s, bagSize.y / 2 * s, bagSize.z / 2 * s * 0.9)),
+      position: new CANNON.Vec3(center.x, center.y, center.z),
+      quaternion: new CANNON.Quaternion(q.x, q.y, q.z, q.w),
+      linearDamping: 0.05, angularDamping: 0.12,
+    });
+    body.velocity.set((Math.random() - 0.5) * 0.5, 0.4 + Math.random() * 0.4, (Math.random() - 0.5) * 0.5);
+    body.angularVelocity.set((Math.random() - 0.5) * 8, (Math.random() - 0.5) * 4, (Math.random() - 0.5) * 8);
+    world.addBody(body);
+    b.body = body;
+  }
+  select(selected);
+}
+
+function restoreAll() {
+  for (const b of bags) {
+    if (!b.body) continue;
+    world.removeBody(b.body); b.body = null;
+    b.root.position.copy(b.base.pos);
+    b.root.quaternion.setFromEuler(new THREE.Euler(0, b.base.rotY, 0));
+    b.spinner.position.y = 0; b.spinner.rotation.set(0, 0, 0);
+    b.shadow.visible = true; b.spinning = true;
+  }
+  select(selected);
+}
+
+// ---------- AR (Android / WebXR)
 const bags = [];
-let selected = null, hitTestSource = null;
+let selected = null, hitTestSource = null, tapHitSource = null, lastTapHit = null;
 const reticle = new THREE.Mesh(new THREE.RingGeometry(0.035, 0.045, 32).rotateX(-Math.PI / 2),
   new THREE.MeshBasicMaterial({ color: 0xffffff }));
 reticle.matrixAutoUpdate = false; reticle.visible = false; scene.add(reticle);
@@ -189,20 +305,30 @@ async function checkSupport() {
   $("support").textContent = "這個瀏覽器不支援 AR。請用 Android 的 Chrome 開啟（不要用 LINE、IG 內建瀏覽器），並確認已安裝 Google Play Services for AR。";
 }
 
+async function requestHits(session, makeSource) {
+  // feature points let bags land on small or uneven things (machines, laptops), not only big planes
+  try { return await makeSource(["plane", "point"]); } catch { return await makeSource(undefined); }
+}
+
 $("startAR").addEventListener("click", async () => {
-  $("overlay").style.display = "block";   // dom-overlay root must be visible when the session starts
+  $("overlay").style.display = "block";
   try {
     const session = await navigator.xr.requestSession("immersive-ar", {
       requiredFeatures: ["hit-test"], optionalFeatures: ["dom-overlay"],
       domOverlay: { root: $("overlay") } });
     renderer.xr.setReferenceSpaceType("local");
     await renderer.xr.setSession(session);
-    hitTestSource = await session.requestHitTestSource({ space: await session.requestReferenceSpace("viewer") });
+    const viewer = await session.requestReferenceSpace("viewer");
+    hitTestSource = await requestHits(session, (types) =>
+      session.requestHitTestSource(types ? { space: viewer, entityTypes: types } : { space: viewer }));
+    tapHitSource = await requestHits(session, (types) =>
+      session.requestHitTestSourceForTransientInput(types
+        ? { profile: "generic-touchscreen", entityTypes: types } : { profile: "generic-touchscreen" })).catch(() => null);
     session.addEventListener("end", onSessionEnd);
     previewBag.root.visible = false;
     $("landing").style.display = "none";
-    $("overlay").style.display = "block";
     $("arText").value = $("landingText").value;
+    floorY = Infinity;
     select(null);
   } catch (err) {
     $("overlay").style.display = "none";
@@ -212,30 +338,40 @@ $("startAR").addEventListener("click", async () => {
 });
 
 function onSessionEnd() {
-  hitTestSource = null; reticle.visible = false;
+  hitTestSource = tapHitSource = null; reticle.visible = false;
   bags.splice(0).forEach(disposeBag); selected = null;
   previewBag.root.visible = true;
+  setUIHidden(false);
   $("overlay").style.display = "none"; $("landing").style.display = "block";
-  camera.position.set(0, 0.07, 0.78); camera.lookAt(0, 0.035, 0);
+  resetPreviewCam();
 }
 
-// taps on the UI panels must not place bags
-document.querySelectorAll("#overlay .panel").forEach((p) =>
+document.querySelectorAll("#overlay .panel, #showUI").forEach((p) =>
   p.addEventListener("beforexrselect", (e) => e.preventDefault()));
 
 function select(bag) {
   if (selected) selected.ring.visible = false;
   selected = bag;
-  if (bag) { bag.ring.visible = true; $("arText").value = bag.text; }
+  if (bag) { bag.ring.visible = !bag.body; $("arText").value = bag.text; }
   $("editLabel").textContent = bag ? "正在修改選取的這一包" : "新的一包要寫的字";
-  ["smaller", "bigger", "spin", "deselect", "remove"].forEach((id) => ($(id).disabled = !bag));
-  if (bag) $("spin").textContent = bag.spinning ? "⏸ 停轉" : "▶ 旋轉";
+  const live = bag && !bag.body;
+  $("smaller").disabled = $("bigger").disabled = $("spin").disabled = !live;
+  $("remove").disabled = $("deselect").disabled = !bag;
+  $("drop").disabled = !bags.some((b) => !b.body);
+  $("restore").disabled = !bags.some((b) => b.body);
+  if (live) $("spin").textContent = bag.spinning ? "⏸ 停轉" : "▶ 旋轉";
   updateHint();
 }
 function updateHint() {
-  $("hint").textContent = !reticle.visible ? "慢慢移動手機，掃描桌面或平面…"
-    : selected ? "點畫面空白處放下一包；點其他乖乖可以切換選取"
-    : "點畫面放一包乖乖";
+  $("hint").textContent = !reticle.visible && !bags.length ? "慢慢移動手機，掃描桌面或平面…"
+    : bags.some((b) => b.body) ? "按「↺ 復原」可以讓乖乖回到原位"
+    : selected ? "點想放的位置再放一包；點其他乖乖可以切換選取"
+    : "點想放的位置放一包乖乖（先掃一下地板，掉下來才會落在地上）";
+}
+function setUIHidden(hidden) {
+  ["topPanel", "bottomPanel", "hint"].forEach((id) => ($(id).style.visibility = hidden ? "hidden" : "visible"));
+  $("showUI").style.display = hidden ? "block" : "none";
+  if (selected) selected.ring.visible = !hidden && !selected.body;
 }
 
 $("arText").addEventListener("input", (e) => { if (selected) setBagText(selected, e.target.value); });
@@ -243,8 +379,23 @@ $("smaller").onclick = () => { selected.scale = Math.max(0.3, selected.scale / 1
 $("bigger").onclick = () => { selected.scale = Math.min(4, selected.scale * 1.25); selected.root.scale.setScalar(selected.scale); };
 $("spin").onclick = () => { selected.spinning = !selected.spinning; select(selected); };
 $("deselect").onclick = () => select(null);
-$("remove").onclick = () => { const b = selected; select(null); bags.splice(bags.indexOf(b), 1); disposeBag(b); };
+$("remove").onclick = () => { const b = selected; select(null); bags.splice(bags.indexOf(b), 1); disposeBag(b); select(null); };
+$("drop").onclick = dropAll;
+$("restore").onclick = restoreAll;
+$("hideUI").onclick = () => setUIHidden(true);
+$("showUI").onclick = () => setUIHidden(false);
 $("exit").onclick = () => renderer.xr.getSession()?.end();
+
+function placeBag(pos) {
+  const bag = makeBag($("arText").value);
+  const cam = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+  const rotY = Math.atan2(cam.x - pos.x, cam.z - pos.z);
+  bag.root.position.copy(pos);
+  bag.root.rotation.y = rotY;
+  bag.base = { pos: pos.clone(), rotY };
+  scene.add(bag.root); bags.push(bag);
+  select(bag);
+}
 
 const controller = renderer.xr.getController(0);
 scene.add(controller);
@@ -255,33 +406,58 @@ controller.addEventListener("select", () => {
   raycaster.ray.direction.set(0, 0, -1).applyMatrix4(rot);
   const hit = raycaster.intersectObjects(bags.map((b) => b.spinner), true)[0];
   if (hit) { select(hit.object.userData.bag); return; }
-  if (!reticle.visible) return;
-  const bag = makeBag($("arText").value);
-  const p = new THREE.Vector3().setFromMatrixPosition(reticle.matrix);
-  const cam = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
-  bag.root.position.copy(p);
-  bag.root.rotation.y = Math.atan2(cam.x - p.x, cam.z - p.z);
-  scene.add(bag.root); bags.push(bag);
-  select(bag);
+  // place where the finger tapped; fall back to the reticle in the middle of the screen
+  if (lastTapHit && performance.now() - lastTapHit.t < 600) placeBag(lastTapHit.pos);
+  else if (reticle.visible) placeBag(new THREE.Vector3().setFromMatrixPosition(reticle.matrix));
 });
 
 // ---------- loop
 const clock = new THREE.Clock();
+const tmpPos = new THREE.Vector3();
 renderer.setAnimationLoop((time, frame) => {
   const dt = Math.min(clock.getDelta(), 0.06);
   if (frame && hitTestSource) {
+    const ref = renderer.xr.getReferenceSpace();
     const results = frame.getHitTestResults(hitTestSource);
     const was = reticle.visible;
     if (results.length) {
+      const m = results[0].getPose(ref).transform.matrix;
       reticle.visible = true;
-      reticle.matrix.fromArray(results[0].getPose(renderer.xr.getReferenceSpace()).transform.matrix);
+      reticle.matrix.fromArray(m);
+      floorY = Math.min(floorY, m[13]);
     } else reticle.visible = false;
     if (was !== reticle.visible) updateHint();
+    if (tapHitSource) {
+      for (const r of frame.getHitTestResultsForTransientInput(tapHitSource)) {
+        if (!r.results.length) continue;
+        const m = r.results[0].getPose(ref).transform.matrix;
+        tmpPos.set(m[12], m[13], m[14]);
+        lastTapHit = { pos: tmpPos.clone(), t: performance.now() };
+        floorY = Math.min(floorY, m[13]);
+      }
+    }
+  }
+  if (bags.some((b) => b.body)) world.step(1 / 60, dt, 4);
+  for (const b of bags) {
+    if (b.body) { b.root.position.copy(b.body.position); b.root.quaternion.copy(b.body.quaternion); }
+    else if (b.spinning) b.spinner.rotation.y += 0.72 * dt;
   }
   if (previewBag?.root.visible) previewBag.spinner.rotation.y += 0.72 * dt;
-  for (const b of bags) if (b.spinning) b.spinner.rotation.y += 0.72 * dt;
   renderer.render(scene, camera);
 });
+
+// test hook (only with ?debug): lets a desktop browser try placement + physics without AR
+if (location.search.includes("debug")) {
+  window.__kk = {
+    place(x, y, z, text) { $("arText").value = text; previewBag.root.visible = false;
+      const bag = makeBag(text); bag.root.position.set(x, y, z); bag.base = { pos: new THREE.Vector3(x, y, z), rotY: 0 };
+      scene.add(bag.root); bags.push(bag); select(bag); },
+    floor(y) { floorY = y; }, drop: dropAll, restore: restoreAll,
+    cam(x, y, z, tx, ty, tz) { camera.position.set(x, y, z); camera.lookAt(tx, ty, tz); },
+    usdz: async () => { await buildUSDZ(); return usdzUrl ? (await (await fetch(usdzUrl)).arrayBuffer()).byteLength : 0; },
+    count: () => bags.length,
+  };
+}
 </script>
 </body>
 </html>
