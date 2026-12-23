@@ -296,7 +296,18 @@ const bags = [];
 let selected = null, hitTestSource = null, tapHitSource = null, lastTapHit = null;
 const reticle = new THREE.Mesh(new THREE.RingGeometry(0.035, 0.045, 32).rotateX(-Math.PI / 2),
   new THREE.MeshBasicMaterial({ color: 0xffffff }));
-reticle.matrixAutoUpdate = false; reticle.visible = false; scene.add(reticle);
+reticle.visible = false; scene.add(reticle);
+let reticleLost = 0;          // seconds since the reticle last had a surface
+
+// first hit-test result that lies on a horizontal, upward-facing plane (floor, desk, top of a box)
+const hitPos = new THREE.Vector3();
+function horizontalHit(results, ref) {
+  for (const r of results) {
+    const m = r.getPose(ref)?.transform.matrix;
+    if (m && m[5] > 0.9) return hitPos.set(m[12], m[13], m[14]);   // plane normal = pose Y axis
+  }
+  return null;
+}
 
 async function checkSupport() {
   const ok = navigator.xr && await navigator.xr.isSessionSupported("immersive-ar").catch(() => false);
@@ -306,8 +317,8 @@ async function checkSupport() {
 }
 
 async function requestHits(session, makeSource) {
-  // feature points let bags land on small or uneven things (machines, laptops), not only big planes
-  try { return await makeSource(["plane", "point"]); } catch { return await makeSource(undefined); }
+  // planes only: feature points are noisy and made the reticle jump around
+  try { return await makeSource(["plane"]); } catch { return await makeSource(undefined); }
 }
 
 $("startAR").addEventListener("click", async () => {
@@ -365,7 +376,7 @@ function select(bag) {
 function updateHint() {
   $("hint").textContent = !reticle.visible && !bags.length ? "慢慢移動手機，掃描桌面或平面…"
     : bags.some((b) => b.body) ? "按「↺ 復原」可以讓乖乖回到原位"
-    : selected ? "點想放的位置再放一包；點其他乖乖可以切換選取"
+    : selected ? "點想放的位置再放一包；按住乖乖拖動可以移動，點其他乖乖可以切換選取"
     : "點想放的位置放一包乖乖（先掃一下地板，掉下來才會落在地上）";
 }
 function setUIHidden(hidden) {
@@ -400,16 +411,29 @@ function placeBag(pos) {
 const controller = renderer.xr.getController(0);
 scene.add(controller);
 const raycaster = new THREE.Raycaster(), rot = new THREE.Matrix4();
-controller.addEventListener("select", () => {
+let pendingStart = false, touchedBag = null, dragBag = null;
+
+function bagUnderFinger() {
   rot.identity().extractRotation(controller.matrixWorld);
   raycaster.ray.origin.setFromMatrixPosition(controller.matrixWorld);
   raycaster.ray.direction.set(0, 0, -1).applyMatrix4(rot);
-  const hit = raycaster.intersectObjects(bags.map((b) => b.spinner), true)[0];
-  if (hit) { select(hit.object.userData.bag); return; }
+  return raycaster.intersectObjects(bags.map((b) => b.spinner), true)[0]?.object.userData.bag ?? null;
+}
+// the finger's pose is only up to date on the next frame, so the bag check runs there
+function resolveTouch() {
+  pendingStart = false;
+  touchedBag = bagUnderFinger();
+  if (touchedBag) { select(touchedBag); dragBag = touchedBag.body ? null : touchedBag; }
+}
+controller.addEventListener("selectstart", () => { pendingStart = true; touchedBag = dragBag = null; });
+controller.addEventListener("select", () => {
+  if (pendingStart) resolveTouch();
+  if (touchedBag) return;                       // tapped or dragged a bag: no new bag
   // place where the finger tapped; fall back to the reticle in the middle of the screen
   if (lastTapHit && performance.now() - lastTapHit.t < 600) placeBag(lastTapHit.pos);
-  else if (reticle.visible) placeBag(new THREE.Vector3().setFromMatrixPosition(reticle.matrix));
+  else if (reticle.visible) placeBag(reticle.position.clone());
 });
+controller.addEventListener("selectend", () => { pendingStart = false; dragBag = null; });
 
 // ---------- loop
 const clock = new THREE.Clock();
@@ -418,22 +442,31 @@ renderer.setAnimationLoop((time, frame) => {
   const dt = Math.min(clock.getDelta(), 0.06);
   if (frame && hitTestSource) {
     const ref = renderer.xr.getReferenceSpace();
-    const results = frame.getHitTestResults(hitTestSource);
     const was = reticle.visible;
-    if (results.length) {
-      const m = results[0].getPose(ref).transform.matrix;
-      reticle.visible = true;
-      reticle.matrix.fromArray(m);
-      floorY = Math.min(floorY, m[13]);
-    } else reticle.visible = false;
+    const h = horizontalHit(frame.getHitTestResults(hitTestSource), ref);
+    if (h) {
+      // smooth the reticle like model-viewer does; snap if it was lost for a while
+      if (!reticle.visible || reticleLost > 0.3) reticle.position.copy(h);
+      else reticle.position.lerp(h, 1 - Math.exp(-dt * 14));
+      reticle.visible = true; reticleLost = 0;
+      floorY = Math.min(floorY, h.y);
+    } else if ((reticleLost += dt) > 0.25) reticle.visible = false;   // brief dropouts don't blink it
     if (was !== reticle.visible) updateHint();
+
+    if (pendingStart) resolveTouch();
+    let tap = null;
     if (tapHitSource) {
       for (const r of frame.getHitTestResultsForTransientInput(tapHitSource)) {
-        if (!r.results.length) continue;
-        const m = r.results[0].getPose(ref).transform.matrix;
-        tmpPos.set(m[12], m[13], m[14]);
-        lastTapHit = { pos: tmpPos.clone(), t: performance.now() };
-        floorY = Math.min(floorY, m[13]);
+        const t = horizontalHit(r.results, ref);
+        if (t) { tap = tmpPos.copy(t); break; }
+      }
+    }
+    if (tap) {
+      lastTapHit = { pos: tap.clone(), t: performance.now() };
+      floorY = Math.min(floorY, tap.y);
+      if (dragBag) {                              // drag a placed bag along the surface
+        dragBag.root.position.lerp(tap, 1 - Math.exp(-dt * 18));
+        dragBag.base.pos.copy(dragBag.root.position);
       }
     }
   }
