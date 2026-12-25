@@ -17,6 +17,7 @@
   .btn.accent { background: #b45309; }
   .btn.danger { background: #8b2d2d; }
   .btn:disabled { opacity: .4; }
+  #smaller, #bigger { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 
   #landing { position: fixed; left: 0; right: 0; bottom: 0; padding: 18px 18px 26px;
     background: linear-gradient(transparent, rgba(0,0,0,.78) 30%); }
@@ -116,7 +117,7 @@ scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
 const key = new THREE.DirectionalLight(0xfff8ef, 1.6); key.position.set(1.5, 3, 2);
 scene.add(key, new THREE.HemisphereLight(0xeff6ff, 0x263238, 0.9));
 
-const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.01, 40);
+const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.01, 10000);
 const resetPreviewCam = () => { camera.position.set(0, 0.07, 0.78); camera.lookAt(0, 0.035, 0); };
 resetPreviewCam();
 addEventListener("resize", () => {
@@ -390,8 +391,19 @@ function setUIHidden(hidden) {
 }
 
 $("arText").addEventListener("input", (e) => { if (selected) setBagText(selected, e.target.value); });
-$("smaller").onclick = () => { selected.scale = Math.max(0.3, selected.scale / 1.25); selected.root.scale.setScalar(selected.scale); };
-$("bigger").onclick = () => { selected.scale = Math.min(4, selected.scale * 1.25); selected.root.scale.setScalar(selected.scale); };
+// tap = one step, hold = keeps scaling. The bounds only keep the maths valid (0.2 mm to 2 km tall).
+function scaleSelected(f) {
+  if (!selected || selected.body) return;
+  selected.scale = Math.min(1e4, Math.max(1e-3, selected.scale * f));
+  selected.root.scale.setScalar(selected.scale);
+}
+let scaleDir = 0, scaleHeld = 0;
+for (const [id, dir] of [["smaller", -1], ["bigger", 1]]) {
+  const el = $(id), stop = () => { scaleDir = 0; };
+  el.addEventListener("pointerdown", () => { if (el.disabled) return; scaleDir = dir; scaleHeld = 0; scaleSelected(1.25 ** dir); });
+  ["pointerup", "pointercancel", "pointerleave", "lostpointercapture"].forEach((t) => el.addEventListener(t, stop));
+  el.addEventListener("contextmenu", (e) => e.preventDefault());
+}
 $("spin").onclick = () => { selected.spinning = !selected.spinning; select(selected); };
 $("deselect").onclick = () => select(null);
 $("remove").onclick = () => { const b = selected; select(null); bags.splice(bags.indexOf(b), 1); disposeBag(b); select(null); };
@@ -444,6 +456,7 @@ const clock = new THREE.Clock();
 const tmpPos = new THREE.Vector3();
 renderer.setAnimationLoop((time, frame) => {
   const dt = Math.min(clock.getDelta(), 0.06);
+  if (scaleDir && (scaleHeld += dt) > 0.3) scaleSelected(Math.exp(scaleDir * 1.6 * dt));   // about 5x per second
   if (frame && hitTestSource) {
     const ref = renderer.xr.getReferenceSpace();
     const was = reticle.visible;
@@ -492,7 +505,7 @@ if (location.search.includes("debug")) {
     floor(y) { floorY = y; }, drop: dropAll, restore: restoreAll,
     cam(x, y, z, tx, ty, tz) { camera.position.set(x, y, z); camera.lookAt(tx, ty, tz); },
     usdz: async () => { await buildUSDZ(); return usdzUrl ? (await (await fetch(usdzUrl)).arrayBuffer()).byteLength : 0; },
-    count: () => bags.length,
+    count: () => bags.length, scale: () => selected?.scale,
   };
 }
 </script>
