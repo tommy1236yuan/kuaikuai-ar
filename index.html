@@ -82,9 +82,9 @@
     <button id="spin" class="btn" disabled>⏸ 停轉</button>
     <button id="remove" class="btn danger" disabled>🗑 刪除</button>
     <button id="deselect" class="btn" disabled>✚ 再放</button>
-    <button id="drop" class="btn accent" disabled>💥 掉下來</button>
-    <button id="restore" class="btn" disabled>↺ 復原</button>
     <button id="hideUI" class="btn">🎬 隱藏</button>
+    <button id="launch" class="btn accent">🚀 發射</button>
+    <button id="clear" class="btn danger" disabled>🧹 清空</button>
     <button id="exit" class="btn">✕ 結束</button>
   </div>
   <button id="showUI" aria-label="顯示介面">👁</button>
@@ -157,32 +157,49 @@ function drawBag(ctx, text) {
   ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(EXPIRY, 0, 0); ctx.restore();
 }
 
-function makeBag(text) {
+// a skin is one printed texture + material; bags with the same text can share it
+function makeSkin(text) {
   const canvas = Object.assign(document.createElement("canvas"), { width: TEX, height: TEX });
   const ctx = canvas.getContext("2d");
   const tex = new THREE.CanvasTexture(canvas);
   Object.assign(tex, { colorSpace: THREE.SRGBColorSpace, flipY: false,
     wrapS: THREE.ClampToEdgeWrapping, wrapT: THREE.ClampToEdgeWrapping,
-    anisotropy: renderer.capabilities.getMaxAnisotropy() });
+    anisotropy: Math.min(8, renderer.capabilities.getMaxAnisotropy()) });
   const mat = new THREE.MeshPhysicalMaterial({ map: tex, roughness: 0.3, metalness: 0.14,
     clearcoat: 0.5, clearcoatRoughness: 0.24, side: THREE.DoubleSide });
+  drawBag(ctx, text);
+  return { text, ctx, tex, mat, refs: 0 };
+}
+function disposeSkin(skin) { skin.tex.dispose(); skin.mat.dispose(); }
+function wear(bag, skin) {
+  const old = bag.skin;
+  bag.skin = skin; skin.refs++;
+  bag.spinner.traverse((o) => { if (o.userData.bag) o.material = skin.mat; });
+  if (old && !--old.refs && old !== ammoSkin) disposeSkin(old);
+}
+function makeBag(text, skin = makeSkin(text)) {
   const model = bagTemplate.clone(true);
   const spinner = new THREE.Group(); spinner.add(model);
   const root = new THREE.Group();
   const shadow = new THREE.Mesh(shadowGeo, shadowMat); shadow.position.y = 0.001;
   const ring = new THREE.Mesh(ringGeo, ringMat); ring.position.y = 0.002; ring.visible = false;
-  spinner.add(shadow);          // shadow turns with the bag
   root.add(spinner, ring);
-  const bag = { root, spinner, shadow, ring, canvas, ctx, tex, mat, text: "", scale: 1, spinning: true,
-    body: null, base: null };
-  model.traverse((o) => { if (o.isMesh) { o.material = mat; o.userData.bag = bag; } });
-  setBagText(bag, text);
+  const bag = { root, spinner, shadow, ring, text, scale: 1, spinning: true, skin: null, body: null, dyn: false };
+  model.traverse((o) => { if (o.isMesh) o.userData.bag = bag; });
+  wear(bag, skin);
+  spinner.add(shadow);          // shadow turns with the bag
   return bag;
 }
-function setBagText(bag, text) { bag.text = text; drawBag(bag.ctx, text); bag.tex.needsUpdate = true; }
+function setBagText(bag, text) {
+  bag.text = text;
+  if (bag.skin.refs > 1 || bag.skin === ammoSkin) return wear(bag, makeSkin(text));
+  bag.skin.text = text; drawBag(bag.skin.ctx, text); bag.skin.tex.needsUpdate = true;
+}
 function disposeBag(bag) {
   if (bag.body) world.removeBody(bag.body);
-  bag.tex.dispose(); bag.mat.dispose(); scene.remove(bag.root);
+  if (bag.fallShadow) { bag.fallShadow.material.dispose(); scene.remove(bag.fallShadow); }
+  if (!--bag.skin.refs && bag.skin !== ammoSkin) disposeSkin(bag.skin);
+  scene.remove(bag.root);
 }
 
 // ---------- preview (before AR)
@@ -226,7 +243,7 @@ async function buildUSDZ() {
   bag.shadow.visible = false;
   const group = new THREE.Group(); group.add(bag.root);
   const data = await new USDZExporter().parseAsync(group, { quickLookCompatible: true, maxTextureSize: 2048 });
-  bag.tex.dispose(); bag.mat.dispose();
+  disposeSkin(bag.skin);
   if (usdzUrl) URL.revokeObjectURL(usdzUrl);
   usdzUrl = URL.createObjectURL(new Blob([data], { type: "model/vnd.usdz+zip" }));
   usdzBusy = false;
@@ -242,74 +259,107 @@ $("startQL").addEventListener("click", () => {
 });
 
 // ---------- physics
-const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
+// Every bag has a box body. A placed bag is kinematic (it spins in place) until something physical
+// touches it; a launched bag is dynamic from the start.
+const GRAVITY = 9.82, MAX_LAUNCHED = 40;
+const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -GRAVITY, 0) });
 world.broadphase = new CANNON.SAPBroadphase(world);
 world.allowSleep = true;
-world.defaultContactMaterial.friction = 0.45;
-world.defaultContactMaterial.restitution = 0.15;
-const floorBody = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
-floorBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
-world.addBody(floorBody);
-let floorY = Infinity;            // lowest surface seen by the hit test = the floor
+world.solver.iterations = 14;
+world.defaultContactMaterial.friction = 0.5;
+world.defaultContactMaterial.restitution = 0.12;
 
-function dropAll() {
-  const live = bags.filter((b) => !b.body);
-  if (!live.length) return;
-  const fy = Number.isFinite(floorY) ? floorY : Math.min(...bags.map((b) => b.base.pos.y));
-  floorBody.position.y = Math.min(fy, ...bags.map((b) => b.base.pos.y));
-  for (const b of live) {
-    const s = b.scale, h = bagSize.y * s;
-    const q = new THREE.Quaternion().multiplyQuaternions(b.root.quaternion, b.spinner.quaternion);
-    const center = b.root.position.clone(); center.y += h / 2;
-    b.spinner.rotation.set(0, 0, 0);
-    b.spinner.position.y = -bagSize.y / 2;
-    b.root.quaternion.copy(q);
-    b.root.position.copy(center);
-    b.shadow.visible = false; b.ring.visible = false;
-    const body = new CANNON.Body({
-      mass: 0.12,
-      shape: new CANNON.Box(new CANNON.Vec3(bagSize.x / 2 * s, bagSize.y / 2 * s, bagSize.z / 2 * s * 0.9)),
-      position: new CANNON.Vec3(center.x, center.y, center.z),
-      quaternion: new CANNON.Quaternion(q.x, q.y, q.z, q.w),
-      linearDamping: 0.05, angularDamping: 0.12,
-    });
-    body.velocity.set((Math.random() - 0.5) * 0.5, 0.4 + Math.random() * 0.4, (Math.random() - 0.5) * 0.5);
-    body.angularVelocity.set((Math.random() - 0.5) * 8, (Math.random() - 0.5) * 4, (Math.random() - 0.5) * 8);
-    world.addBody(body);
-    b.body = body;
-  }
-  select(selected);
+// One endless plane per surface height, so bags aimed at a desk land on the desk and bags aimed at the
+// floor land on the floor. A bag only collides with other bags and with the surface it belongs to.
+const levels = [];
+function levelFor(y) {
+  let best = null;
+  for (const l of levels) if (!best || Math.abs(l.y - y) < Math.abs(best.y - y)) best = l;
+  if (best && (Math.abs(best.y - y) < 0.04 || levels.length >= 28)) return best;
+  const bit = 2 << levels.length;
+  const body = new CANNON.Body({ mass: 0, shape: new CANNON.Plane(), collisionFilterGroup: bit, collisionFilterMask: 1 });
+  body.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+  body.position.y = y;
+  world.addBody(body);
+  const level = { y, bit, body };
+  levels.push(level);
+  return level;
+}
+function setLevel(bag, y) { bag.level = levelFor(y); bag.body.collisionFilterMask = 1 | bag.level.bit; }
+const wakeAll = () => { for (const b of bags) if (b.dyn) b.body.wakeUp(); };
+
+const halfOf = (s) => new CANNON.Vec3(bagSize.x / 2 * s, bagSize.y / 2 * s, bagSize.z / 2 * s * 0.9);
+const massOf = (s) => 0.12 * Math.min(4, Math.max(0.3, s));
+function addBody(bag, dynamic) {
+  bag.body = new CANNON.Body({
+    mass: dynamic ? massOf(bag.scale) : 0,
+    type: dynamic ? CANNON.Body.DYNAMIC : CANNON.Body.KINEMATIC,
+    shape: new CANNON.Box(halfOf(bag.scale)),
+    linearDamping: 0.01, angularDamping: 0.15,
+    sleepSpeedLimit: 0.15, sleepTimeLimit: 0.6, collisionFilterGroup: 1,
+  });
+  bag.body.addEventListener("collide", (e) => {
+    const other = e.body.userBag;
+    if (!bag.dyn && other?.dyn) makeDynamic(bag);
+  });
+  bag.body.userBag = bag;
+  bag.dyn = dynamic;
+}
+const qTmp = new THREE.Quaternion();
+function syncKinematic(b) {           // body follows the spinning bag
+  const p = b.root.position;
+  b.body.position.set(p.x, p.y + bagSize.y / 2 * b.scale, p.z);
+  qTmp.multiplyQuaternions(b.root.quaternion, b.spinner.quaternion);
+  b.body.quaternion.set(qTmp.x, qTmp.y, qTmp.z, qTmp.w);
+  b.body.aabbNeedsUpdate = true;
+}
+function showAsDynamic(b) {           // body centre becomes the bag's origin
+  b.spinner.rotation.set(0, 0, 0);
+  b.spinner.position.y = -bagSize.y / 2;
+  b.shadow.visible = b.ring.visible = false;
+  b.fallShadow = new THREE.Mesh(fallShadowGeo, shadowMat.clone());
+  scene.add(b.fallShadow);
+}
+function makeDynamic(b) {             // a placed bag got hit: it falls over like the rest
+  b.dyn = true;
+  b.body.type = CANNON.Body.DYNAMIC;
+  b.body.mass = massOf(b.scale);
+  b.body.updateMassProperties();
+  b.body.wakeUp();
+  showAsDynamic(b);
+  if (b === dragBag) dragBag = null;
+  if (b === selected) select(b);
 }
 
-function restoreAll() {
-  for (const b of bags) {
-    if (!b.body) continue;
-    world.removeBody(b.body); b.body = null;
-    b.root.position.copy(b.base.pos);
-    b.root.quaternion.setFromEuler(new THREE.Euler(0, b.base.rotY, 0));
-    b.spinner.position.y = 0; b.spinner.rotation.set(0, 0, 0);
-    b.shadow.visible = true; b.spinning = true;
+const fallShadowGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+const axes = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+function updateDynamic(b) {
+  b.root.position.copy(b.body.position);
+  b.root.quaternion.copy(b.body.quaternion);
+  // soft shadow that follows the outline of the tumbling bag and fades with height
+  const s = b.scale;
+  axes[0].set(bagSize.x / 2 * s, 0, 0); axes[1].set(0, bagSize.y / 2 * s, 0); axes[2].set(0, 0, bagSize.z / 2 * s);
+  let u = null, best = 0, up = 0;
+  for (const a of axes) {
+    a.applyQuaternion(b.root.quaternion); up += Math.abs(a.y);
+    const l = Math.hypot(a.x, a.z); if (l > best) { best = l; u = a; }
   }
-  select(selected);
+  const ux = u.x / best, uz = u.z / best;
+  let eu = 0, ew = 0;
+  for (const a of axes) { eu += Math.abs(a.x * ux + a.z * uz); ew += Math.abs(a.z * ux - a.x * uz); }
+  const m = b.fallShadow, height = b.root.position.y - up - b.level.y;
+  m.position.set(b.root.position.x, b.level.y + 0.001, b.root.position.z);
+  m.rotation.y = Math.atan2(-uz, ux);
+  m.scale.set(eu * 2.5, 1, ew * 2.5);
+  m.material.opacity = Math.min(1, Math.max(0, 1 - height / (bagSize.y * s * 2.5)));
 }
 
-// ---------- AR (Android / WebXR)
+// ---------- AR state
 const bags = [];
-let selected = null, hitTestSource = null, tapHitSource = null, lastTapHit = null;
+let selected = null, sources = null, lastTap = null, ammoScale = 1;
 const reticle = new THREE.Mesh(new THREE.RingGeometry(0.035, 0.045, 32).rotateX(-Math.PI / 2),
   new THREE.MeshBasicMaterial({ color: 0xffffff }));
 reticle.visible = false; scene.add(reticle);
-let reticleLost = 0;          // seconds since the reticle last had a surface
-
-// first hit-test result that lies on a horizontal, upward-facing plane (floor, desk, top of a box)
-const hitPos = new THREE.Vector3();
-function horizontalHit(results, ref) {
-  for (const r of results) {
-    const m = r.getPose(ref)?.transform.matrix;
-    if (m && m[5] > 0.9) return hitPos.set(m[12], m[13], m[14]);   // plane normal = pose Y axis
-  }
-  return null;
-}
 
 async function checkSupport() {
   const ok = navigator.xr && await navigator.xr.isSessionSupported("immersive-ar").catch(() => false);
@@ -318,9 +368,88 @@ async function checkSupport() {
   $("support").textContent = "這個瀏覽器不支援 AR。請用 Android 的 Chrome 開啟（不要用 LINE、IG 內建瀏覽器），並確認已安裝 Google Play Services for AR。";
 }
 
-async function requestHits(session, makeSource) {
-  // planes only: feature points are noisy and made the reticle jump around
-  try { return await makeSource(["plane"]); } catch { return await makeSource(undefined); }
+// ---------- surface tracking
+// 1. Several rays look for planes, not just the centre one: tilted-down rays reach the nearby floor or desk sooner.
+// 2. Once a surface height is known, the aim point is computed on it, so gaps in detection don't matter.
+// 3. Before any plane exists, a steady height from feature points is used as an estimate (amber ring).
+const track = { y: null, real: false, centreAge: 0, searching: 0, samples: [], floor: Infinity,
+  pos: new THREE.Vector3(), dir: new THREE.Vector3(0, 0, -1), lost: 0 };
+const resetTrack = () => Object.assign(track, { y: null, real: false, centreAge: 0, searching: 0, samples: [], floor: Infinity, lost: 0 });
+
+function rayToHeight(o, d, y) {
+  if (d.y > -0.035) return null;
+  const t = (y - o.y) / d.y;
+  return t > 0.05 && t < 30 ? new THREE.Vector3().copy(o).addScaledVector(d, t) : null;
+}
+function setSurface(y) {
+  if (!track.real) {
+    const est = track.y;
+    if (est !== null && Math.abs(y - est) < 0.35) {        // settle what was placed on the estimate
+      for (const l of levels) if (Math.abs(l.y - est) < 0.05) { l.y = y; l.body.position.y = y; l.body.aabbNeedsUpdate = true; }
+      for (const b of bags) if (b.estimated && !b.dyn) b.root.position.y += y - est;
+      wakeAll();
+    }
+    for (const b of bags) b.estimated = false;
+    track.real = true;
+  }
+  track.y = y;
+  track.floor = Math.min(track.floor, y);
+}
+function estimateSurface(points) {
+  if (track.dir.y < -0.2) for (const p of points)
+    if (p.up > 0.7 && p.pos.y < track.pos.y - 0.15) track.samples.push(p.pos.y);
+  track.samples.splice(0, track.samples.length - 40);
+  if (track.samples.length < 12 || bags.some((b) => b.estimated)) return;
+  const s = [...track.samples].sort((a, b) => a - b), mid = s[s.length >> 1];
+  const spread = s[Math.floor(s.length * 0.8)] - s[Math.floor(s.length * 0.2)];
+  if (spread < 0.05) track.y = track.y === null ? mid : track.y + (mid - track.y) * 0.15;
+}
+// centre / sides / points: this frame's hits as { pos, up }; returns the aim point or null
+function updateTracking(dt, centre, sides, points) {
+  let aim = null;
+  if (centre) { setSurface(centre.pos.y); track.centreAge = 0; aim = centre.pos; }
+  else {
+    track.centreAge += dt;
+    if (sides.length && (!track.real || track.centreAge > 1.2)) {
+      const near = track.y ?? sides[0].pos.y;
+      setSurface(sides.reduce((a, b) => (Math.abs(b.pos.y - near) < Math.abs(a.pos.y - near) ? b : a)).pos.y);
+    } else if (!track.real) estimateSurface(points);
+    if (track.y !== null) aim = rayToHeight(track.pos, track.dir, track.y);
+  }
+  track.searching = track.y === null ? track.searching + dt : 0;
+  if (aim) {
+    if (!reticle.visible || track.lost > 0.3) reticle.position.copy(aim);
+    else reticle.position.lerp(aim, 1 - Math.exp(-dt * 14));
+    reticle.visible = true; track.lost = 0;
+  } else if ((track.lost += dt) > 0.25) reticle.visible = false;
+  reticle.material.color.set(track.real ? 0xffffff : 0xfbbf24);
+  reticle.scale.setScalar(Math.max(1, reticle.position.distanceTo(track.pos) * 0.7));   // stays visible far away
+  return aim;
+}
+
+const toHit = (r, ref) => {
+  const m = r.getPose(ref)?.transform.matrix;
+  return m ? { pos: new THREE.Vector3(m[12], m[13], m[14]), up: m[5] } : null;
+};
+const planeHit = (results, ref) => {      // first upward-facing plane; walls and slopes are skipped
+  for (const r of results) { const h = toHit(r, ref); if (h && h.up > 0.9) return h; }
+  return null;
+};
+async function openSources(session) {
+  const viewer = await session.requestReferenceSpace("viewer");
+  const ask = (type, down = 0, side = 0) => {
+    const a = down * Math.PI / 180, b = side * Math.PI / 180;
+    const o = { space: viewer, entityTypes: [type] };
+    if (down || side) o.offsetRay = new XRRay({ x: 0, y: 0, z: 0, w: 1 },
+      { x: Math.sin(b) * Math.cos(a), y: -Math.sin(a), z: -Math.cos(b) * Math.cos(a), w: 0 });
+    return Promise.resolve().then(() => session.requestHitTestSource(o)).catch(() => null);
+  };
+  const [centre, a, b, c, d, p1, p2] = await Promise.all([
+    ask("plane").then((s) => s ?? session.requestHitTestSource({ space: viewer })),
+    ask("plane", 20), ask("plane", 10), ask("plane", 14, 12), ask("plane", 14, -12), ask("point"), ask("point", 14)]);
+  const tap = await Promise.resolve().then(() => session.requestHitTestSourceForTransientInput(
+    { profile: "generic-touchscreen", entityTypes: ["plane"] })).catch(() => null);
+  return { centre, sides: [a, b, c, d].filter(Boolean), points: [p1, p2].filter(Boolean), tap };
 }
 
 $("startAR").addEventListener("click", async () => {
@@ -331,71 +460,85 @@ $("startAR").addEventListener("click", async () => {
       domOverlay: { root: $("overlay") } });
     renderer.xr.setReferenceSpaceType("local");
     await renderer.xr.setSession(session);
-    const viewer = await session.requestReferenceSpace("viewer");
-    hitTestSource = await requestHits(session, (types) =>
-      session.requestHitTestSource(types ? { space: viewer, entityTypes: types } : { space: viewer }));
-    tapHitSource = await requestHits(session, (types) =>
-      session.requestHitTestSourceForTransientInput(types
-        ? { profile: "generic-touchscreen", entityTypes: types } : { profile: "generic-touchscreen" })).catch(() => null);
     session.addEventListener("end", onSessionEnd);
     previewBag.root.visible = false;
     $("landing").style.display = "none";
     $("arText").value = $("landingText").value;
-    floorY = Infinity;
-    select(null);
+    resetTrack(); setMode("edit"); select(null);
+    sources = await openSources(session);
   } catch (err) {
+    renderer.xr.getSession()?.end();
     $("overlay").style.display = "none";
     $("support").style.display = "block";
     $("support").textContent = "無法啟動 AR：" + err.message;
   }
 });
 
+function clearAll() {
+  select(null);
+  bags.splice(0).forEach(disposeBag);
+  levels.splice(0).forEach((l) => world.removeBody(l.body));
+  if (ammoSkin) { const s = ammoSkin; ammoSkin = null; if (!s.refs) disposeSkin(s); }
+  ammoScale = 1; dragBag = touchedBag = null;
+  select(null);
+}
 function onSessionEnd() {
-  hitTestSource = tapHitSource = null; reticle.visible = false;
-  bags.splice(0).forEach(disposeBag); selected = null;
+  sources = null; reticle.visible = false;
+  clearAll(); setMode("edit");
   previewBag.root.visible = true;
-  setUIHidden(false);
   $("overlay").style.display = "none"; $("landing").style.display = "block";
   resetPreviewCam();
 }
 
+// ---------- interface
 document.querySelectorAll("#overlay .panel, #showUI").forEach((p) =>
   p.addEventListener("beforexrselect", (e) => e.preventDefault()));
 
 function select(bag) {
   if (selected) selected.ring.visible = false;
   selected = bag;
-  if (bag) { bag.ring.visible = !bag.body && !uiHidden; $("arText").value = bag.text; }
-  $("editLabel").textContent = bag ? "正在修改選取的這一包" : "新的一包要寫的字";
-  const live = bag && !bag.body;
+  if (bag) { bag.ring.visible = !bag.dyn && mode === "edit"; $("arText").value = bag.text; }
+  $("editLabel").textContent = bag ? "正在修改選取的這一包" : "新的一包／發射的乖乖要寫的字";
+  const live = bag && !bag.dyn;
   $("smaller").disabled = $("bigger").disabled = $("spin").disabled = !live;
   $("remove").disabled = $("deselect").disabled = !bag;
-  $("drop").disabled = !bags.some((b) => !b.body);
-  $("restore").disabled = !bags.some((b) => b.body);
+  $("clear").disabled = !bags.length;
   if (live) $("spin").textContent = bag.spinning ? "⏸ 停轉" : "▶ 旋轉";
   updateHint();
 }
 function updateHint() {
-  $("hint").textContent = !reticle.visible && !bags.length ? "慢慢移動手機，掃描桌面或平面…"
-    : bags.some((b) => b.body) ? "按「↺ 復原」可以讓乖乖回到原位"
+  const text = track.y === null
+      ? (track.searching > 4 ? "還在找平面：對著有花紋的地方，把手機左右平移約 30 公分（原地轉動沒有用），環境亮一點會更快"
+        : "鏡頭朝下對著桌面或地板，左右平移手機…")
+    : !track.real && !bags.length ? "黃圈是粗估位置，可以先放；找到平面後會自動校正"
+    : selected?.dyn ? "這一包已經掉落，可以改字或刪除"
     : selected ? "點想放的位置再放一包；按住乖乖拖動可以移動，點其他乖乖可以切換選取"
-    : "點想放的位置放一包乖乖（先掃一下地板，掉下來才會落在地上）";
+    : "點想放的位置放一包乖乖，或按「🚀 發射」";
+  if ($("hint").textContent !== text) $("hint").textContent = text;
 }
-let uiHidden = false;
-function setUIHidden(hidden) {
-  uiHidden = hidden;
-  reticle.material.visible = !hidden;   // the white ring still works for tapping, it just isn't drawn
+// edit: panels shown. clean: everything hidden, taps still place and drag. launch: everything hidden, taps fire.
+let mode = "edit";
+function setMode(m) {
+  mode = m;
+  const hidden = m !== "edit";
+  reticle.material.visible = !hidden;
   ["topPanel", "bottomPanel", "hint"].forEach((id) => ($(id).style.visibility = hidden ? "hidden" : "visible"));
   $("showUI").style.display = hidden ? "block" : "none";
-  if (selected) selected.ring.visible = !hidden && !selected.body;
+  if (hidden) $("arText").blur();
+  if (selected) selected.ring.visible = !hidden && !selected.dyn;
 }
 
 $("arText").addEventListener("input", (e) => { if (selected) setBagText(selected, e.target.value); });
 // tap = one step, hold = keeps scaling. The bounds only keep the maths valid (0.2 mm to 2 km tall).
 function scaleSelected(f) {
-  if (!selected || selected.body) return;
-  selected.scale = Math.min(1e4, Math.max(1e-3, selected.scale * f));
-  selected.root.scale.setScalar(selected.scale);
+  if (!selected || selected.dyn) return;
+  const b = selected;
+  ammoScale = b.scale = Math.min(1e4, Math.max(1e-3, b.scale * f));
+  b.root.scale.setScalar(b.scale);
+  const box = b.body.shapes[0];
+  box.halfExtents.copy(halfOf(b.scale));
+  box.updateConvexPolyhedronRepresentation(); box.updateBoundingSphereRadius();
+  b.body.updateBoundingRadius(); b.body.aabbNeedsUpdate = true;
 }
 let scaleDir = 0, scaleHeld = 0;
 for (const [id, dir] of [["smaller", -1], ["bigger", 1]]) {
@@ -406,108 +549,131 @@ for (const [id, dir] of [["smaller", -1], ["bigger", 1]]) {
 }
 $("spin").onclick = () => { selected.spinning = !selected.spinning; select(selected); };
 $("deselect").onclick = () => select(null);
-$("remove").onclick = () => { const b = selected; select(null); bags.splice(bags.indexOf(b), 1); disposeBag(b); select(null); };
-$("drop").onclick = dropAll;
-$("restore").onclick = restoreAll;
-$("hideUI").onclick = () => setUIHidden(true);
-$("showUI").onclick = () => setUIHidden(false);
+function removeBag(b) { if (b === selected) select(null); bags.splice(bags.indexOf(b), 1); disposeBag(b); wakeAll(); }
+$("remove").onclick = () => { removeBag(selected); select(null); };
+$("clear").onclick = clearAll;
+$("hideUI").onclick = () => setMode("clean");
+$("launch").onclick = () => { select(null); setMode("launch"); };
+$("showUI").onclick = () => { setMode("edit"); select(selected); };
 $("exit").onclick = () => renderer.xr.getSession()?.end();
 
+// ---------- placing and launching
 function placeBag(pos) {
   const bag = makeBag($("arText").value);
-  const cam = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
-  const rotY = Math.atan2(cam.x - pos.x, cam.z - pos.z);
   bag.root.position.copy(pos);
-  bag.root.rotation.y = rotY;
-  bag.base = { pos: pos.clone(), rotY };
+  bag.root.rotation.y = Math.atan2(track.pos.x - pos.x, track.pos.z - pos.z);
+  bag.estimated = !track.real;
+  addBody(bag, false); setLevel(bag, pos.y); syncKinematic(bag); world.addBody(bag.body);
   scene.add(bag.root); bags.push(bag);
   select(bag);
+}
+
+let ammoSkin = null;                  // launched bags share one texture, or a pile would fill the phone's memory
+function launchBag() {
+  const text = $("arText").value, s = ammoScale;
+  if (!ammoSkin || ammoSkin.text !== text) {
+    if (ammoSkin && !ammoSkin.refs) disposeSkin(ammoSkin);
+    ammoSkin = makeSkin(text);
+  }
+  const old = bags.filter((b) => b.launched);
+  if (old.length >= MAX_LAUNCHED) removeBag(old[0]);
+
+  const right = new THREE.Vector3().crossVectors(track.dir, new THREE.Vector3(0, 1, 0)).normalize();
+  const up = new THREE.Vector3().crossVectors(right, track.dir);
+  const from = track.pos.clone().addScaledVector(track.dir, Math.max(0.3, bagSize.y * s * 0.8)).addScaledVector(up, -0.12);
+  // land on the surface in the middle of the picture; with none there, fly through the middle and drop to the floor
+  const aim = track.y !== null ? rayToHeight(track.pos, track.dir, track.y) : null;
+  const ground = aim ? aim.y : Number.isFinite(track.floor) ? track.floor : track.y ?? track.pos.y - 1.3;
+  const to = aim ? aim.clone() : track.pos.clone().addScaledVector(track.dir, 3);
+  if (aim) to.y += bagSize.z / 2 * s;
+  const T = Math.min(1.8, Math.max(0.45, 0.35 + from.distanceTo(to) * 0.2));
+
+  const bag = makeBag(text, ammoSkin);
+  bag.scale = s; bag.root.scale.setScalar(s); bag.launched = true; bag.estimated = !track.real;
+  addBody(bag, true); setLevel(bag, ground); showAsDynamic(bag);
+  bag.body.position.set(from.x, from.y, from.z);
+  bag.body.quaternion.setFromEuler(0, Math.atan2(-track.dir.x, -track.dir.z), 0);
+  bag.body.velocity.set((to.x - from.x) / T, (to.y - from.y) / T + GRAVITY * T / 2, (to.z - from.z) / T);
+  const r = () => (Math.random() - 0.5) * 9;
+  bag.body.angularVelocity.set(r(), r(), r());
+  world.addBody(bag.body);
+  scene.add(bag.root); bags.push(bag);
+  updateDynamic(bag);
 }
 
 const controller = renderer.xr.getController(0);
 scene.add(controller);
 const raycaster = new THREE.Raycaster(), rot = new THREE.Matrix4();
-let pendingStart = false, touchedBag = null, dragBag = null;
+let touching = false, touchFrames = 0, touchedBag = null, dragBag = null;
 
-function bagUnderFinger() {
+function aimFinger() {
+  controller.updateMatrixWorld(true);
   rot.identity().extractRotation(controller.matrixWorld);
   raycaster.ray.origin.setFromMatrixPosition(controller.matrixWorld);
   raycaster.ray.direction.set(0, 0, -1).applyMatrix4(rot);
-  return raycaster.intersectObjects(bags.map((b) => b.spinner), true)[0]?.object.userData.bag ?? null;
 }
-// the finger's pose is only up to date on the next frame, so the bag check runs there
-function resolveTouch() {
-  pendingStart = false;
-  touchedBag = bagUnderFinger();
-  if (touchedBag) { select(touchedBag); dragBag = touchedBag.body ? null : touchedBag; }
-}
-controller.addEventListener("selectstart", () => { pendingStart = true; touchedBag = dragBag = null; });
-controller.addEventListener("select", () => {
-  if (pendingStart) resolveTouch();
-  if (touchedBag) return;                       // tapped or dragged a bag: no new bag
-  // place where the finger tapped; fall back to the reticle in the middle of the screen
-  if (lastTapHit && performance.now() - lastTapHit.t < 600) placeBag(lastTapHit.pos);
-  else if (reticle.visible) placeBag(reticle.position.clone());
+controller.addEventListener("selectstart", () => {
+  if (mode === "launch") { launchBag(); return; }
+  touching = true; touchFrames = 0; touchedBag = dragBag = lastTap = null;
 });
-controller.addEventListener("selectend", () => { pendingStart = false; dragBag = null; });
+controller.addEventListener("select", () => {
+  if (mode === "launch" || !touching || touchedBag) return;   // fired, or tapped / dragged a bag
+  if (lastTap) placeBag(lastTap);
+  else if (!touchFrames && reticle.visible) placeBag(reticle.position.clone());   // very quick tap
+});
+controller.addEventListener("selectend", () => { touching = false; dragBag = null; });
+
+// the finger's pose is only up to date inside a frame, so touches are resolved here
+function updateTouch(dt, tapHit) {
+  if (!touching) return;
+  aimFinger();
+  if (!touchFrames++) {
+    touchedBag = raycaster.intersectObjects(bags.map((b) => b.spinner), true)[0]?.object.userData.bag ?? null;
+    if (touchedBag) { select(touchedBag); dragBag = touchedBag.dyn ? null : touchedBag; }
+  }
+  const height = dragBag ? dragBag.root.position.y : track.y;
+  const p = tapHit?.pos ?? (height === null ? null : rayToHeight(raycaster.ray.origin, raycaster.ray.direction, height));
+  if (!p) return;
+  lastTap = p.clone();
+  if (tapHit) track.floor = Math.min(track.floor, p.y);
+  if (dragBag) { dragBag.root.position.lerp(p, 1 - Math.exp(-dt * 18)); setLevel(dragBag, p.y); }
+}
 
 // ---------- loop
 const clock = new THREE.Clock();
-const tmpPos = new THREE.Vector3();
+function stepWorld(dt) {
+  for (const b of bags) if (!b.dyn) { if (b.spinning) b.spinner.rotation.y += 0.72 * dt; syncKinematic(b); }
+  if (!bags.some((b) => b.dyn)) return;
+  world.step(1 / 60, dt, 4);
+  for (const b of bags) if (b.dyn) updateDynamic(b);
+}
 renderer.setAnimationLoop((time, frame) => {
   const dt = Math.min(clock.getDelta(), 0.06);
   if (scaleDir && (scaleHeld += dt) > 0.3) scaleSelected(Math.exp(scaleDir * 1.6 * dt));   // about 5x per second
-  if (frame && hitTestSource) {
+  if (frame && sources) {
     const ref = renderer.xr.getReferenceSpace();
-    const was = reticle.visible;
-    const h = horizontalHit(frame.getHitTestResults(hitTestSource), ref);
-    if (h) {
-      // smooth the reticle like model-viewer does; snap if it was lost for a while
-      if (!reticle.visible || reticleLost > 0.3) reticle.position.copy(h);
-      else reticle.position.lerp(h, 1 - Math.exp(-dt * 14));
-      reticle.visible = true; reticleLost = 0;
-      floorY = Math.min(floorY, h.y);
-    } else if ((reticleLost += dt) > 0.25) reticle.visible = false;   // brief dropouts don't blink it
-    if (was !== reticle.visible) updateHint();
-
-    if (pendingStart) resolveTouch();
-    let tap = null;
-    if (tapHitSource) {
-      for (const r of frame.getHitTestResultsForTransientInput(tapHitSource)) {
-        const t = horizontalHit(r.results, ref);
-        if (t) { tap = tmpPos.copy(t); break; }
-      }
-    }
-    if (tap) {
-      lastTapHit = { pos: tap.clone(), t: performance.now() };
-      floorY = Math.min(floorY, tap.y);
-      if (dragBag) {                              // drag a placed bag along the surface
-        dragBag.root.position.lerp(tap, 1 - Math.exp(-dt * 18));
-        dragBag.base.pos.copy(dragBag.root.position);
-      }
+    const pose = frame.getViewerPose(ref);
+    if (pose) {
+      const m = pose.transform.matrix;
+      track.pos.set(m[12], m[13], m[14]); track.dir.set(-m[8], -m[9], -m[10]).normalize();
+      updateTracking(dt, planeHit(frame.getHitTestResults(sources.centre), ref),
+        sources.sides.map((s) => planeHit(frame.getHitTestResults(s), ref)).filter(Boolean),
+        track.real ? [] : sources.points.flatMap((s) => frame.getHitTestResults(s).slice(0, 1).map((r) => toHit(r, ref))).filter(Boolean));
+      let tapHit = null;
+      if (sources.tap) for (const r of frame.getHitTestResultsForTransientInput(sources.tap)) tapHit ??= planeHit(r.results, ref);
+      updateTouch(dt, tapHit);
+      updateHint();
     }
   }
-  if (bags.some((b) => b.body)) world.step(1 / 60, dt, 4);
-  for (const b of bags) {
-    if (b.body) { b.root.position.copy(b.body.position); b.root.quaternion.copy(b.body.quaternion); }
-    else if (b.spinning) b.spinner.rotation.y += 0.72 * dt;
-  }
+  stepWorld(dt);
   if (previewBag?.root.visible) previewBag.spinner.rotation.y += 0.72 * dt;
   renderer.render(scene, camera);
 });
 
-// test hook (only with ?debug): lets a desktop browser try placement + physics without AR
-if (location.search.includes("debug")) {
-  window.__kk = {
-    place(x, y, z, text) { $("arText").value = text; previewBag.root.visible = false;
-      const bag = makeBag(text); bag.root.position.set(x, y, z); bag.base = { pos: new THREE.Vector3(x, y, z), rotY: 0 };
-      scene.add(bag.root); bags.push(bag); select(bag); },
-    floor(y) { floorY = y; }, drop: dropAll, restore: restoreAll,
-    cam(x, y, z, tx, ty, tz) { camera.position.set(x, y, z); camera.lookAt(tx, ty, tz); },
-    usdz: async () => { await buildUSDZ(); return usdzUrl ? (await (await fetch(usdzUrl)).arrayBuffer()).byteLength : 0; },
-    count: () => bags.length, scale: () => selected?.scale,
-  };
-}
+// test hook, only with ?debug
+if (location.search.includes("debug")) window.__kk = { THREE, bags, levels, track, world, reticle, scene, camera, renderer,
+  previewBag: () => previewBag, updateTracking, placeBag, launchBag, clearAll, setMode, select, stepWorld,
+  usdz: async () => { await buildUSDZ(); return (await (await fetch(usdzUrl)).arrayBuffer()).byteLength; } };
 </script>
 </body>
 </html>
