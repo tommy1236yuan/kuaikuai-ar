@@ -364,7 +364,7 @@ document.querySelectorAll("#overlay .panel, #showUI").forEach((p) =>
 function select(bag) {
   if (selected) selected.ring.visible = false;
   selected = bag;
-  if (bag) { bag.ring.visible = !bag.body; $("arText").value = bag.text; }
+  if (bag) { bag.ring.visible = !bag.body && !uiHidden; $("arText").value = bag.text; }
   $("editLabel").textContent = bag ? "正在修改選取的這一包" : "新的一包要寫的字";
   const live = bag && !bag.body;
   $("smaller").disabled = $("bigger").disabled = $("spin").disabled = !live;
@@ -380,7 +380,10 @@ function updateHint() {
     : selected ? "點想放的位置再放一包；按住乖乖拖動可以移動，點其他乖乖可以切換選取"
     : "點想放的位置放一包乖乖（先掃一下地板，掉下來才會落在地上）";
 }
+let uiHidden = false;
 function setUIHidden(hidden) {
+  uiHidden = hidden;
+  reticle.material.visible = !hidden;   // the white ring still works for tapping, it just isn't drawn
   ["topPanel", "bottomPanel", "hint"].forEach((id) => ($(id).style.visibility = hidden ? "hidden" : "visible"));
   $("showUI").style.display = hidden ? "block" : "none";
   if (selected) selected.ring.visible = !hidden && !selected.body;
